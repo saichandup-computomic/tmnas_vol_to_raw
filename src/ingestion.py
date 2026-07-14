@@ -1,10 +1,6 @@
-# MAGIC %md
-# MAGIC # RAW XML Ingestion Pipeline
-# MAGIC Ingests XML files from Volume, validates structure, routes bad files to quarantine.
-
 import dlt
 from pyspark.sql import functions as F
-from pyspark.sql.types import StringType
+from pyspark.sql.types import StringType, StructType, StructField
 import xml.etree.ElementTree as ET
 
 # Pipeline configuration
@@ -37,70 +33,78 @@ def raw_xml_binary():
     )
 
 # ============================================================
-# STEP 2: Validate XML and extract metadata
+# STEP 2: Single-pass XML parsing UDF
+# Parses each file ONCE and returns all metadata in a struct.
+# Previous version parsed each file 4 times (once per UDF).
 # ============================================================
-@F.udf(returnType=StringType())
-def validate_xml(content):
-    """Returns None if valid XML, error message if invalid."""
+_XML_TYPE_MAPPING = {
+    "PersonalAutoPolicy": "PersonalAuto",
+    "PersonalAuto": "PersonalAuto",
+    "CommercialPolicy": "Commercial",
+    "Commercial": "Commercial",
+    "AccidentAndHealth": "AccidentAndHealth",
+    "AccidentAndHealthPolicy": "AccidentAndHealth",
+    "AccidentHealth": "AccidentAndHealth",
+    "EnvironmentalPackage": "Environmental",
+    "EnvironmentalPackagePolicy": "Environmental",
+    "EnvironmentalPolicy": "Environmental",
+}
+
+_OPERATION_TAGS = {"transactiontype", "operation", "actioncode", "transactionrequesttypecode"}
+_OPERATION_ATTRS = ["TransactionType", "Operation", "Action"]
+
+_metadata_schema = StructType([
+    StructField("validation_error", StringType()),
+    StructField("root_element", StringType()),
+    StructField("xml_type", StringType()),
+    StructField("operation", StringType()),
+])
+
+@F.udf(returnType=_metadata_schema)
+def parse_xml_metadata(content):
+    """Single-pass XML parsing: validate + extract all metadata at once.
+
+    Returns a struct with:
+      - validation_error: None if valid, error message if malformed
+      - root_element: root tag name (namespace stripped)
+      - xml_type: mapped insurance type category
+      - operation: transaction type (Issue, Renew, Cancel, etc.)
+    """
     if content is None:
-        return "NULL_CONTENT"
+        return ("NULL_CONTENT", None, "UNKNOWN", None)
+
+    # Attempt to parse
     try:
-        ET.fromstring(content)
-        return None  # Valid
+        root = ET.fromstring(content)
     except ET.ParseError as e:
-        return str(e)
+        return (str(e), None, "UNKNOWN", None)
     except Exception as e:
-        return f"UNEXPECTED_ERROR: {str(e)}"
+        return (f"UNEXPECTED_ERROR: {str(e)}", None, "UNKNOWN", None)
 
-@F.udf(returnType=StringType())
-def extract_root_element(content):
-    """Extract root element name from XML to determine type."""
-    try:
-        root = ET.fromstring(content)
-        # Strip namespace if present
-        tag = root.tag
-        if "}" in tag:
-            tag = tag.split("}")[1]
-        return tag
-    except:
-        return None
+    # Extract root element (strip namespace)
+    tag = root.tag
+    if "}" in tag:
+        tag = tag.split("}")[1]
 
-@F.udf(returnType=StringType())
-def extract_xml_type(root_element):
-    """Map root element to insurance XML type."""
-    if root_element is None:
-        return "UNKNOWN"
-    mapping = {
-        "PersonalAutoPolicy": "PersonalAuto",
-        "PersonalAuto": "PersonalAuto",
-        "CommercialPolicy": "Commercial",
-        "Commercial": "Commercial",
-        "AccidentAndHealth": "AccidentAndHealth",
-        "AccidentHealth": "AccidentAndHealth",
-        "EnvironmentalPackage": "Environmental",
-        "EnvironmentalPolicy": "Environmental",
-    }
-    return mapping.get(root_element, "OTHER")
+    # Map to xml_type
+    xml_type = _XML_TYPE_MAPPING.get(tag, "OTHER")
 
-@F.udf(returnType=StringType())
-def extract_operation(content):
-    """Extract operation type (Issue, Renew, Cancel, etc.) from XML."""
-    try:
-        root = ET.fromstring(content)
-        # Common patterns: look for TransactionType, Operation, or ActionCode elements
-        for elem in root.iter():
-            tag = elem.tag
-            if "}" in tag:
-                tag = tag.split("}")[1]
-            if tag.lower() in ("transactiontype", "operation", "actioncode", "transactionrequesttypecode"):
-                return elem.text
-        # Fallback: check root element attributes
-        for attr in ["TransactionType", "Operation", "Action"]:
+    # Extract operation
+    operation = "UNKNOWN"
+    for elem in root.iter():
+        elem_tag = elem.tag
+        if "}" in elem_tag:
+            elem_tag = elem_tag.split("}")[1]
+        if elem_tag.lower() in _OPERATION_TAGS:
+            operation = elem.text
+            break
+    if operation == "UNKNOWN":
+        for attr in _OPERATION_ATTRS:
             if attr in root.attrib:
-                return root.attrib[attr]
-        return "UNKNOWN"
-    except:
-        return None
+                operation = root.attrib[attr]
+                break
+
+    return (None, tag, xml_type, operation)
 
 # ============================================================
 # STEP 3: Validated + enriched stream (temporary view)
@@ -113,18 +117,20 @@ def extract_operation(content):
 def xml_validated():
     return (
         dlt.read_stream("raw_xml_binary")
-        .withColumn("validation_error", validate_xml(F.col("raw_content")))
+        # Single UDF call extracts all metadata at once
+        .withColumn("_meta", parse_xml_metadata(F.col("raw_content")))
+        .withColumn("validation_error", F.col("_meta.validation_error"))
         .withColumn("is_valid", F.col("validation_error").isNull())
-        .withColumn("root_element", extract_root_element(F.col("raw_content")))
-        .withColumn("xml_type", extract_xml_type(F.col("root_element")))
-        .withColumn("operation", extract_operation(F.col("raw_content")))
+        .withColumn("root_element", F.col("_meta.root_element"))
+        .withColumn("xml_type", F.col("_meta.xml_type"))
+        .withColumn("operation", F.col("_meta.operation"))
         .withColumn("ingestion_timestamp", F.current_timestamp())
         # _rescued_data: captures metadata about extraction anomalies
         # Populated when xml_type is unrecognized or operation couldn't be extracted
         .withColumn("_rescued_data", F.when(
-            (F.col("xml_type") == "OTHER") | 
-            (F.col("xml_type") == "UNKNOWN") | 
-            (F.col("operation").isNull()) | 
+            (F.col("xml_type") == "OTHER") |
+            (F.col("xml_type") == "UNKNOWN") |
+            (F.col("operation").isNull()) |
             (F.col("operation") == "UNKNOWN"),
             F.to_json(F.struct(
                 F.col("root_element").alias("unmatched_root_element"),
@@ -133,8 +139,9 @@ def xml_validated():
                 F.col("file_path").alias("source_file")
             ))
         ).otherwise(F.lit(None).cast("string")))
+        .drop("_meta")
     )
-    
+
 # ============================================================
 # STEP 4: RAW Events table (valid XML only)
 # ============================================================
