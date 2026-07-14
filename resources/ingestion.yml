@@ -1,0 +1,19 @@
+resources:
+  pipelines:
+    xml_raw_ingestion:
+      name: "xml-raw-ingestion-${bundle.target}"
+      target: "raw_${bundle.target}"           # Target schema
+      catalog: "tpcdi"                         # Your catalog
+      development: true                         # Overridden by target mode
+      continuous: false                         # Triggered mode
+      channel: "CURRENT"
+      photon: true
+      serverless: true
+      libraries:
+        - file:
+            path: ../src/ingestion.py
+        - file:
+            path: ../src/validator.py
+      configuration:
+        "source_volume_path": "/Volumes/tpcdi/tmnas_dev_test/tmnas_dev/files"
+        "quarantine_volume_path": "/Volumes/tpcdi/tmnas_dev_test/tmnas_dev/quarantine"

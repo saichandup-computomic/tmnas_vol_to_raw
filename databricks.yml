@@ -1,0 +1,27 @@
+bundle:
+  name: tmnas-vol-raw-ingestion
+
+include:
+  - resources/*.yml
+
+workspace:
+  root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-f663f509-f7b0.cloud.databricks.com
+
+  staging:
+    workspace:
+      host: https://dbc-f663f509-f7b0.cloud.databricks.com
+
+  prod:
+    mode: production
+    workspace:
+      host: https://dbc-f663f509-f7b0.cloud.databricks.com
+      root_path: /Workspace/Production/.bundle/${bundle.name}
+    run_as:
+      service_principal_name: "d7b1e313-d7d8-4f36-839f-997d210b16dd"  # Replace with your SP
