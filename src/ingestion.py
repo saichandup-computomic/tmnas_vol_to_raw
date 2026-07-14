@@ -119,8 +119,22 @@ def xml_validated():
         .withColumn("xml_type", extract_xml_type(F.col("root_element")))
         .withColumn("operation", extract_operation(F.col("raw_content")))
         .withColumn("ingestion_timestamp", F.current_timestamp())
+        # _rescued_data: captures metadata about extraction anomalies
+        # Populated when xml_type is unrecognized or operation couldn't be extracted
+        .withColumn("_rescued_data", F.when(
+            (F.col("xml_type") == "OTHER") | 
+            (F.col("xml_type") == "UNKNOWN") | 
+            (F.col("operation").isNull()) | 
+            (F.col("operation") == "UNKNOWN"),
+            F.to_json(F.struct(
+                F.col("root_element").alias("unmatched_root_element"),
+                F.col("xml_type").alias("derived_xml_type"),
+                F.col("operation").alias("derived_operation"),
+                F.col("file_path").alias("source_file")
+            ))
+        ).otherwise(F.lit(None).cast("string")))
     )
-
+    
 # ============================================================
 # STEP 4: RAW Events table (valid XML only)
 # ============================================================
@@ -144,7 +158,8 @@ def raw_events():
             F.col("xml_type"),
             F.col("operation"),
             F.col("root_element"),
-            F.col("file_size_bytes")
+            F.col("file_size_bytes"),
+            F.col("_rescued_data")
         )
     )
 
@@ -167,4 +182,3 @@ def quarantine_log():
             F.col("file_size_bytes")
         )
     )
-    
